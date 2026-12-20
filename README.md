@@ -117,3 +117,13 @@ If you use this code or dataset, please cite:
 - AraBERT authors
 - TwitterAPI.io
 - Arabic fact-checking initiatives (Misbar, Fatabyyano)
+
+### Running just the collector after the TwitterAPI.io shutdown
+
+Export a separate `BLIPBIRD_API_KEY` in the shell and run
+`python -m src.collector --blipbird` from the repository root. This opt-in
+search uses the existing Arabic query and writes `raw_health_tweets.json`
+only for nonempty results. It needs no cookies or downstream processing keys.
+The default is one paid page. Use `--max-pages N` (1–20) for more. A page
+can include more billable results than the number of unique tweets saved.
+Omit `--blipbird` to return to the original configuration.

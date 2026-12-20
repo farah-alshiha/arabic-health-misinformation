@@ -2,20 +2,12 @@ from __future__ import annotations
 
 import os
 import time
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 import requests
 import json
 
-from .config import TWITTERAPI_KEY, BRIGHT_DATA_AUTH
-from .cookies_utils import get_twitter_cookies
-
 BASE_URL = "https://api.twitterapi.io/twitter/tweet/advanced_search"
-USE_BRIGHT_DATA_FOR_TWITTERAPI = os.getenv("USE_BRIGHT_DATA_FOR_TWITTERAPI", "false").lower() == "true"
-
-PROXIES = {
-    "http":  f"http://{BRIGHT_DATA_AUTH}@brd.superproxy.io:22225",
-    "https": f"http://{BRIGHT_DATA_AUTH}@brd.superproxy.io:22225",
-}
+BLIPBIRD_URL = "https://api.blipbird.com/twitter/tweet/advanced_search"
 
 
 AR_HEALTH_QUERY = (
@@ -35,17 +27,29 @@ def fetch_all_tweets(
     query: str,
     target_n: int = 1000,
     max_pages: int = 50,
+    *,
+    blipbird: bool = False,
 ) -> List[Dict[str, Any]]:
-    headers = {"x-api-key": TWITTERAPI_KEY}
+    proxies = None
+    if blipbird:
+        key = os.getenv("BLIPBIRD_API_KEY", "").strip()
+        if not key:
+            raise RuntimeError("Set BLIPBIRD_API_KEY for --blipbird")
+    else:
+        from .config import TWITTERAPI_KEY, BRIGHT_DATA_AUTH
+
+        key = TWITTERAPI_KEY
+        if os.getenv("USE_BRIGHT_DATA_FOR_TWITTERAPI", "false").lower() == "true":
+            proxy = f"http://{BRIGHT_DATA_AUTH}@brd.superproxy.io:22225"
+            proxies = {"http": proxy, "https": proxy}
+
+    headers = {"x-api-key": key}
     all_tweets: List[Dict[str, Any]] = []
     seen_ids = set()
     cursor = None
     page_count = 0
-    max_retries = 3
-
-    twitter_cookies = get_twitter_cookies()
-    if twitter_cookies:
-        print(f"Loaded {len(twitter_cookies)} Twitter cookies (not used by twitterapi.io).")
+    max_retries = 1 if blipbird else 3
+    seen_cursors = set()
 
     while len(all_tweets) < target_n and page_count < max_pages:
         params = {"query": query, "queryType": "Top"}
@@ -56,28 +60,23 @@ def fetch_all_tweets(
         while retry < max_retries:
             try:
                 resp = requests.get(
-                    BASE_URL,
+                    BLIPBIRD_URL if blipbird else BASE_URL,
                     headers=headers,
                     params=params,
-                    proxies=PROXIES if USE_BRIGHT_DATA_FOR_TWITTERAPI else None,
+                    proxies=proxies,
+                    allow_redirects=False,
                     timeout=30,
                 )
 
+                if resp.status_code == 410 and not blipbird:
+                    raise RuntimeError("TwitterAPI.io has shut down (HTTP 410)")
+                resp.raise_for_status()
                 if resp.status_code != 200:
-                    print(f"HTTP {resp.status_code} from twitterapi.io")
-                    try:
-                        print("Response body:", resp.text[:1000])
-                    except Exception:
-                        pass
-                    resp.raise_for_status()
+                    raise RuntimeError(f"Unexpected HTTP {resp.status_code}")
 
                 data = resp.json()
-
-                # printing first page just to verify schema
-                if page_count == 0:
-                    print("--- Raw response (page 1) ---")
-                    print(json.dumps(data, ensure_ascii=False, indent=2))
-
+                if data.get("status") == "error" or (blipbird and not isinstance(data.get("tweets"), list)):
+                    raise RuntimeError("Search failed or returned an invalid collection")
 
                 tweets = (
                     data.get("tweets")
@@ -85,14 +84,6 @@ def fetch_all_tweets(
                     or data.get("results")
                     or data.get("statuses")
                     or []
-                )
-
-                has_next = bool(
-                    data.get("has_next_page")
-                    or data.get("has_next")
-                    or data.get("next_cursor")
-                    or data.get("next_token")
-                    or data.get("next")
                 )
 
                 cursor = (
@@ -115,42 +106,39 @@ def fetch_all_tweets(
                     f"total={len(all_tweets)}"
                 )
 
-                if not has_next or not tweets:
-                    if not has_next:
-                        print("No more pages (no next cursor / flag).")
-                    if not tweets:
-                        print("This page contained 0 tweets.")
+                if len(all_tweets) >= target_n:
+                    return all_tweets[:target_n]
+                if not tweets or not cursor or data.get("has_next_page", data.get("has_next")) is False:
                     return all_tweets
-
+                if cursor in seen_cursors:
+                    raise RuntimeError("Search cursor repeated")
+                seen_cursors.add(cursor)
                 break
 
-            except requests.exceptions.RequestException as e:
-                print(f"Request error on page {page_count + 1}, attempt {retry + 1}: {e}")
-
-                if hasattr(e, "response") and e.response is not None:
-                    try:
-                        print("Error response body:", e.response.text[:1000])
-                    except Exception:
-                        pass
+            except requests.exceptions.RequestException:
                 retry += 1
+                if retry == max_retries:
+                    raise
                 time.sleep(2 ** retry)
-
-        if retry == max_retries:
-            print("Max retries reached, stopping collection.")
-            break
 
     return all_tweets
 
 
 def main():
-    print("Starting twitterapi.io collector...")
-    
-    tweets = fetch_all_tweets(AR_HEALTH_QUERY, max_pages=20, target_n=100)
-    print(f"Total tweets collected: {len(tweets)}")
+    import argparse
 
-    if tweets:
-        print("--- Sample tweet ---")
-        print(json.dumps(tweets[0], ensure_ascii=False, indent=2))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--blipbird", action="store_true", help="Use paid search with BLIPBIRD_API_KEY")
+    parser.add_argument("--max-pages", type=int, choices=range(1, 21), metavar="1-20")
+    args = parser.parse_args()
+    tweets = fetch_all_tweets(
+        AR_HEALTH_QUERY, max_pages=args.max_pages or (1 if args.blipbird else 20),
+        target_n=100, blipbird=args.blipbird,
+    )
+    if not tweets:
+        print("No tweets collected. Keeping any existing dataset.")
+        return
+    print(f"Total tweets collected: {len(tweets)}")
 
     out_path = "raw_health_tweets.json"
     with open(out_path, "w", encoding="utf-8") as f:
